@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What Can Neural Cellular Automata Do, Really?</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="masthead">
+  <h1>What Can Neural Cellular Automata Do, Really?</h1>
+  <p class="subtitle">Teaching a grid of tiny identical neural networks to catch, to play Pong against you, and to solve mazes you draw — all running live on this page.</p>
+  <p class="byline">An interactive research note &middot; models trained &amp; article written by Claude (Fable&nbsp;5) &middot; June 2026</p>
+</header>
+
+<main>
+
+<section class="prose">
+<p>
+A <em>neural cellular automaton</em> (NCA) is a grid of tiny identical programs. Each cell of the grid stores a little vector of numbers. At every tick, every cell looks only at itself and its eight immediate neighbors, runs the same small neural network as every other cell, and nudges its own state. That's the whole machine. There is no global controller, no attention, no pooling layer that sees the whole board — just one local rule, stamped everywhere, run over and over.
+</p>
+<p>
+The famous NCA results are mostly about <em>making images</em>: growing an emoji from a single seed cell and regenerating it when you cut it in half, <a href="https://distill.pub/2020/growing-ca/">in the classic Distill article</a>, or synthesizing textures, or having pixels of an MNIST digit <a href="https://distill.pub/2020/selforg/mnist/">vote on what digit they're part of</a>. What's been explored much less is NCAs as <em>players</em>: systems that watch a world through pixels, think in their hidden channels, and continuously act. Can a purely local rule track a moving ball, predict where it will bounce, and put a paddle there? Can it plan a route through a maze it has never seen?
+</p>
+<p>
+This page is an attempt to find out, in the most hands-on way possible. Every demo below is a real trained NCA running live in your browser in plain JavaScript — the same ~9,000 parameters that came out of PyTorch, verified to produce bit-for-bit-near-identical states (max deviation ~10<sup>-7</sup> over 5 steps). You can watch every hidden channel of their "minds" while they work, and you can interfere: drag the falling target, play Pong against one, wall the maze solver into a corner and watch it re-plan.
+</p>
+</section>
+
+<section class="prose">
+<h2>1 &middot; The machine</h2>
+<p>
+All four models on this page are the <em>same architecture</em> with different weights — the recipe from the <a href="https://gist.github.com/johnowhitaker/bf664eb56dfe50b05d5ef319a0364dae">training guide</a> this project builds on. The grid state is a stack of 16 channels. The environment writes a few extra read-only <em>observation</em> channels (where the ball is, where the walls are). Each cell perceives its 3×3 neighborhood through four fixed filters — identity, two Sobel filters, and a Laplacian — so it knows "what's here, what changes left–right, what changes up–down, am I on an edge." A two-layer 1×1-convolution MLP (i.e., a per-cell MLP with shared weights) turns those 76 perceived features into a small additive state update:
+</p>
+<pre>perceived = fixed_3x3_filters(concat(state, obs))     # 76 features per cell
+delta     = conv1x1(relu(conv1x1(perceived)))         # 96 hidden units
+state    += tanh(delta) * 0.1                          # gentle, bounded updates</pre>
+</section>
+
+<div class="arch-fig" id="arch-diagram"></div>
+
+<section class="prose">
+<p>
+Two details matter more than they look. First, for the game-playing models each cell only updates with probability 0.5 per step ("stochastic updates"), which desynchronizes the grid and makes the learned dynamics robust. Second, the last layer is initialized to zero, so an untrained NCA does <em>nothing at all</em> — every behavior you see below had to be grown from "do nothing" by gradient descent through the rollout.
+</p>
+<p>
+To get actions out of a grid, one channel (marked ★ in the channel views below) is designated the <em>action channel</em>, and we read it out along one edge: softmax the brightness along the edge into a probability distribution and take its center of mass as a coordinate. The readout is part of the contract: the NCA must <em>physically transport information across the grid</em> to the edge where someone is listening. A cell can only talk to its neighbors, so news of the ball travels at most one cell per NCA step — the grid has a speed of light, and we'll measure it.
+</p>
+</section>
+
+<section class="prose">
+<h2>2 &middot; Warm-up: Catch</h2>
+<p>
+The training guide's worked example: a ball falls from the top of the screen; the NCA reads out an x-coordinate along the bottom edge; a paddle glides toward that coordinate. Dense supervision (cross-entropy toward the target's x position along the readout edge) plus a behavioral tracking loss, trained through 5–10 game-step unrolls. After about two minutes of training it stops dropping balls entirely — <span id="stat-catch"></span> in the final evaluation.
+</p>
+<p>
+But the score is the least interesting part. Watch the hidden channels on the right: the falling ball drags a comet-trail of activity through the hidden state, and a bright column races down to the readout edge ahead of it. <strong>Drag the ball sideways</strong> mid-fall and watch the entire belief structure dissolve and re-form.
+</p>
+</section>
+
+<div class="demo" id="demo-catch">
+  <div class="demo-title">Catch — live</div>
+  <div class="demo-hint">Drag on the game to move the falling ball. Orange = ball, cyan = paddle, gray = floor (these are the literal observation channels the NCA sees). Below the game: the readout distribution along the bottom edge (blue marker = chosen coordinate, green = truth).</div>
+  <div class="demo-flex">
+    <div class="demo-main">
+      <canvas id="catch-game" class="game-canvas"></canvas>
+      <canvas id="catch-readout" class="readout-canvas" width="432" height="46"></canvas>
+      <div class="controls" id="catch-controls"></div>
+      <div class="scoreline" id="catch-score"></div>
+    </div>
+    <div class="demo-side">
+      <div class="side-label">All 16 hidden channels, live (★ = action channel)</div>
+      <div class="mosaic" id="catch-mosaic"></div>
+    </div>
+  </div>
+</div>
+
+<section class="prose">
+<h2>3 &middot; Pong, and the speed of thought</h2>
+<p>
+Catch is nearly a perception task: the answer (the ball's x position) is visible at every moment. So let's make the answer <em>invisible</em>. In Pong, the ball bounces off the top and bottom walls; knowing where it will cross your paddle's plane means extrapolating its velocity through future bounces. A cell can't see velocity — it only sees a blob that was somewhere else one tick ago. Whatever trajectory prediction happens has to be assembled inside the hidden channels, by cells comparing the blob's position against the traces it left behind.
+</p>
+<p>
+We trained the NCA to control the right paddle, reading out a y-coordinate along the right edge. Crucially, the supervision target was <em>not</em> the ball's current height: it was the analytically computed <strong>intercept</strong> — the spot where the ball will eventually cross the paddle plane, folding in every future wall bounce. The green cross in the demo marks that ground-truth intercept; the blue arrow is where the NCA currently "points."
+</p>
+<p>
+<strong>Move your mouse over the game to take the left paddle.</strong> When you look away, an autopilot fills in for you. You can also throttle the NCA's thinking — the <em>steps per tick</em> slider controls how many NCA updates run between game ticks, which is exactly the communication budget of the grid. We trained two paddle players: the standard one, and a <em>fast-ball variant</em> trained on vertical ball speeds faster than its own paddle (the checkbox swaps in its weights, and faster serves with it) — the reason for its existence is the finding right after the demo.
+</p>
+</section>
+
+<div class="demo" id="demo-pong">
+  <div class="demo-title">Pong vs. the NCA — live</div>
+  <div class="demo-hint">You are the green paddle (left, mouse). The NCA is the cyan paddle (right). Green cross = true intercept, blue arrow = NCA's readout. The vertical strip right of the game is the readout distribution along the right edge.</div>
+  <div class="demo-flex">
+    <div class="demo-main" style="display:flex; gap:8px;">
+      <div style="width:528px; max-width:100%;">
+        <canvas id="pong-game" class="game-canvas"></canvas>
+        <div class="controls" id="pong-controls">
+          <span class="slider-group">thinking <input type="range" id="pong-steps" min="1" max="6" value="3" style="width:90px"> <b id="pong-steps-label">3</b> steps/tick</span>
+          <span class="slider-group">ball speed <input type="range" id="pong-speed" min="60" max="170" value="100" style="width:90px"> <b id="pong-speed-label">1.0×</b></span>
+          <label class="radio"><input type="checkbox" id="pong-show-icpt" checked> show true intercept</label>
+          <label class="radio"><input type="checkbox" id="pong-hard-model"> fast-ball variant</label>
+        </div>
+        <div class="controls" id="pong-controls2"></div>
+        <div class="scoreline" id="pong-score"></div>
+      </div>
+      <canvas id="pong-readout" class="readout-canvas" width="46" height="352"></canvas>
+    </div>
+    <div class="demo-side">
+      <div class="side-label">All 16 hidden channels, live (★ = action channel)</div>
+      <div class="mosaic" id="pong-mosaic"></div>
+    </div>
+  </div>
+</div>
+
+<section class="prose">
+<h3>Finding: gradient descent buys a tracker, not a prophet</h3>
+<p id="pong-antic-text">
+Does the NCA chase the ball, or predict it? We measured, at every moment of long evaluation rollouts, the distance between the NCA's readout and (a) the ball's current height versus (b) the true future intercept, binned by how many ticks remain before the ball arrives. The figure below plots the difference — a <em>prediction advantage</em> that is positive when the readout is better explained by the future than by the present.
+</p>
+<p id="pong-antic-text2">
+We genuinely expected prophecy, and we engineered for it: the supervision target was always the intercept, never the ball. We got a tracker anyway. For the standard model the advantage is negative at every meaningful horizon — and in the moments that matter most (a wall bounce imminent, intercept more than half a board away from the ball), its readout sits at error 0.31 from the ball but 0.51 from the intercept. Tracking is simply the lower-loss attractor: when the paddle (speed 0.06/tick) outruns the ball's vertical drift (≤0.035), chasing works, and most of the urgency-weighted gradient comes from near-arrival moments where ball and intercept coincide. So we raised the stakes — a second model trained with vertical ball speeds up to 0.065, faster than the paddle, where pure chasing provably drops balls. That model <em>shifts toward</em> prediction (the bounce-imminent gap narrows from 0.20 to 0.09, and its advantage curve below is roughly half as negative through mid-horizons) but never crosses zero. Even granting it double thinking time doesn't flip it: extra bandwidth makes it a <em>better tracker</em> (hit rate 76%→86%) rather than a prophet. A local rule <em>can</em> carry trajectory information — the blindfold experiment below proves it does — but at this scale, supervision alone didn't make full bounce-folding geometry worth the parameters.
+</p>
+</section>
+
+<div class="figrow">
+  <div class="fig"><div id="fig-pong-antic"></div><div class="caption" id="cap-pong-antic">Prediction advantage = (readout error vs. the ball's current height) − (readout error vs. the true future intercept), binned by time until the ball reaches the paddle plane. Above zero: the readout is better explained as a prediction of where the ball will land than as tracking of where it is.</div></div>
+  <div class="fig"><div id="fig-pong-steps"></div><div class="caption">Hit rate vs. NCA updates per game tick, varied at evaluation time only (both models were trained at 3; each is evaluated on its own ball distribution). Below ~2 steps/tick, information from the ball can no longer outrun the ball itself, and play collapses. You can reproduce this live with the slider above.</div></div>
+</div>
+
+<section class="prose">
+<p id="pong-steps-text"></p>
+<h3>Finding: the grid remembers the ball after you take it away</h3>
+<p>
+A sharper probe of internal state: <em>blindfold</em> the NCA mid-rally. We zero the ball's observation channel for a stretch of ticks right after it crosses midfield (heading toward the paddle), so the only trace of the trajectory is whatever the hidden channels are carrying. The models never experienced this in training. Try it yourself with the <em>blindfold</em> button in the demo above — hold it down and watch the hidden channels keep a ghost of the ball moving.
+</p>
+<p id="pong-blink-text">
+The grid does carry the ball. Blind for 8 ticks — nearly a fifth of the approach — the standard model still returns 91% of balls (vs. 95% fully sighted); blind for 16 ticks it holds 74%, and only at 24 ticks (over half the approach) does it collapse to 35%. The fast-ball model degrades along the same gentle slope. Hold the blindfold button and watch the hidden channels: the comet-wake keeps gliding at the ball's learned speed with nothing feeding it. So the ingredients of prediction — a persistent, moving internal estimate of the ball — demonstrably exist; the previous finding says the readout just prefers to point that estimate at the ball rather than fold it forward through future bounces.
+</p>
+</section>
+
+<div class="figrow">
+  <div class="fig"><div id="fig-pong-blink"></div><div class="caption">Hit rate when the ball's observation channel is blanked for the first N ticks after it crosses midfield moving toward the paddle (~45-tick crossings). The NCA must coast on hidden-state memory alone. Neither model ever saw a blink during training.</div></div>
+</div>
+
+<section class="prose">
+<h2>4 &middot; Mazes: planning as physics</h2>
+<p>
+Games of reflexes are one thing; what about <em>planning</em>? There's a classical trick for turning planning into a local process: the <strong>value field</strong>. Imagine the goal cell holds a beacon at brightness 1.0, and brightness decays by a fixed amount per step of walkable distance. If such a field exists, an agent anywhere in the maze can navigate optimally by just walking uphill — all the intelligence lives in the field. Computing that field is exactly what algorithms like BFS or value iteration do, and value iteration is itself a local update rule. So: can an NCA <em>learn</em> to be a value-iteration machine, from examples alone?
+</p>
+<p>
+We trained the same 16-channel architecture (deterministic updates this time — propagation tasks want synchrony) on thousands of random mazes: observation channels are the wall mask and the goal cell; the target for the action channel is <code>1&nbsp;−&nbsp;distance/120</code>, where distance is the true shortest-path distance in pixels. The loss is applied mid-rollout and late-rollout, so the field must form fast <em>and stay put</em>.
+</p>
+<p>
+<strong>This demo is a sandbox.</strong> Draw walls while the field is flowing and watch it route around your pen. Move the goal and watch the old field drain while a new one floods out. Drop agents (white dots) anywhere — they climb the field greedily. Use <em>zap</em> to erase a circle of hidden state and watch it heal.
+</p>
+</section>
+
+<div class="demo" id="demo-maze">
+  <div class="demo-title">Maze lab — live</div>
+  <div class="demo-hint">The heatmap is the NCA's action channel — its learned value field (bright = close to goal). Green dot = goal. Pick a tool, then click/drag on the maze.</div>
+  <div class="demo-flex">
+    <div class="demo-main">
+      <canvas id="maze-game" class="game-canvas"></canvas>
+      <div class="controls">
+        <label class="radio"><input type="radio" name="maze-tool" value="wall" checked> draw walls</label>
+        <label class="radio"><input type="radio" name="maze-tool" value="erase"> erase</label>
+        <label class="radio"><input type="radio" name="maze-tool" value="goal"> move goal</label>
+        <label class="radio"><input type="radio" name="maze-tool" value="agent"> drop agent</label>
+        <label class="radio"><input type="radio" name="maze-tool" value="zap"> zap field</label>
+      </div>
+      <div class="controls" id="maze-controls">
+        <span class="slider-group">sim speed <input type="range" id="maze-speed" min="0" max="8" value="2" style="width:90px"></span>
+      </div>
+      <div class="scoreline" id="maze-stepcount"></div>
+    </div>
+    <div class="demo-side">
+      <div class="side-label">All 16 hidden channels, live (★ = action channel)</div>
+      <div class="mosaic" id="maze-mosaic"></div>
+    </div>
+  </div>
+</div>
+
+<section class="prose">
+<h3>Finding: the field flows at the grid's speed of light</h3>
+<p id="maze-wavefront-text">
+How fast does goal-ness propagate? The quantity a greedy walker actually cares about is local: <em>does my steepest-uphill neighbor really lie closer to the goal?</em> Below we plot the fraction of cells for which that is true, by true distance from the goal, snapshotted at several rollout times. A clean front of correctness sweeps outward at roughly 0.7–0.8 cells per NCA step — slightly below the hard limit of 1 cell/step imposed by the 3×3 neighborhood. (Interestingly, the raw value field doesn't grow as a tidy expanding ramp — the model hoists the whole field early and then carves correct slopes into it from the goal outward. Only the ordering becomes correct as a wavefront, and ordering is all the walker needs.)
+</p>
+</section>
+
+<div class="figrow">
+  <div class="fig"><div id="fig-maze-wavefront"></div><div class="caption">Fraction of free cells whose steepest-uphill neighbor (on the NCA's value channel) truly lies closer to the goal, vs. distance from the goal, at several rollout times. Dashed line ≈ chance in a corridor. The frontier of correct routing expands outward at ~0.7–0.8 cells per NCA step.</div></div>
+  <div class="fig"><div id="fig-maze-steps"></div><div class="caption">Maze solve rate (greedy agent on the NCA's field) vs. NCA step budget, for mazes of three sizes. The model was trained <em>only</em> on 33×33 mazes; 49×49 and 65×65 are zero-shot generalization to bigger boards than it ever saw.</div></div>
+</div>
+
+<section class="prose">
+<p id="maze-steps-text"></p>
+<h3>Finding: NCAs forget how to stop (and how to fix it)</h3>
+<p>
+Our first maze model had a dirty secret. Trained with rollouts up to ~110 steps, it scored 78% — but if you just <em>kept it running</em>, the beautiful field slowly warped and tore itself apart: 58% solve rate at 192 steps, 20% at 320. Nothing in training ever asked the dynamics to have a fixed point, so they didn't. This is the same persistence problem the original growing-emoji work hit, and the same medicine works for game boards: keep a <em>pool</em> of grid states that survive across training batches, so the model regularly trains on states far older than any single rollout. With the pool, long-horizon performance holds steady (the demo above has been running its field continuously since you scrolled here — check the step counter).
+</p>
+</section>
+
+<section class="prose">
+<h2>5 &middot; So… what <em>can</em> they do?</h2>
+<p>Three small models, one architecture, and a browser later, here is our answer in brief:</p>
+<p>
+<strong>They can act.</strong> An 8,928-parameter local rule, with no global view of the board, learns closed-loop control well enough to be a frustrating Pong opponent — try beating it at 1.3× ball speed.
+</p>
+<p>
+<strong>They can remember.</strong> The hidden channels hold a genuine ballistic model of the world: blindfolded mid-rally, the Pong NCA keeps returning balls it cannot see for a third of their approach. State isn't just smoothing — it's simulation.
+</p>
+<p>
+<strong>But prediction has to be paid for.</strong> Despite supervision aimed squarely at the future intercept, both Pong models settled into tracking with only a partial predictive pull — because tracking was sufficient, and where it wasn't, dying was cheaper than learning geometry. If you want a local rule to be a prophet, you have to build a world where prophets win by a margin gradient descent can feel. We consider this the most useful negative result on the page.
+</p>
+<p>
+<strong>They can plan — by becoming the algorithm.</strong> The maze NCA is, functionally, a learned value-iteration machine: a frontier of correct routing flooding the corridors at ~0.8 cells per step, generalizing zero-shot to boards 4× larger than training. Planning here isn't a search the network performs; it's a physics the network <em>is</em>.
+</p>
+<p>
+<strong>And they have honest, measurable limits.</strong> Computation is bounded by communication: throttle Pong below two thinking steps per tick and skill collapses, exactly when information can no longer outrun the ball. Value fields cap out at their trained dynamic range (ours fades to zero 120 cells from the goal). And without explicit persistence training, every learned dynamic drifts when you run it past its training horizon.
+</p>
+<p>
+What strikes us most, having watched these things for hours: the hidden channels are <em>legible</em>. Predicted intercepts show up as bright spots before the ball arrives; the maze field is literally the plan. When a model's entire computation is forced through spatially local, visualizable state, interpretability stops being an excavation and becomes spectatorship.
+</p>
+<h3>Where this could go</h3>
+<p>
+Everything here was trained with dense, hand-derivable supervision — the natural next question is whether behavioral signal alone (RL, or self-play between two NCAs across one board) can grow the same machinery. Two-player NCA Pong on a shared grid, where each paddle's readout edge is the other's far wall, seems delightfully unhinged. So does giving the maze solver a moving goal, or letting agents <em>be</em> part of the observation so the field learns to coordinate multiple walkers. The substrate clearly has more to give.
+</p>
+</section>
+
+<section class="prose">
+<h2>Notes &amp; reproducibility</h2>
+<p class="note">
+All three models: 16 state channels, 96 hidden units, 8,928 parameters, trained with AdamW through short differentiable-rollout unrolls on Apple-Silicon MPS in 10–25 minutes each, following <a href="https://gist.github.com/johnowhitaker/bf664eb56dfe50b05d5ef319a0364dae">this training guide</a>. The browser runtime is a dependency-free JavaScript reimplementation, checked against PyTorch to ~10<sup>-7</sup> max state error. Demos pause when scrolled off-screen. Code layout: <code>train/</code> (PyTorch training + analysis), <code>web/</code> (this page; <code>nca.js</code> is the whole runtime). Related reading: <a href="https://distill.pub/2020/growing-ca/">Growing NCA</a>, <a href="https://distill.pub/2020/selforg/mnist/">Self-classifying MNIST</a>, <a href="https://distill.pub/selforg/2021/textures/">Texture NCA</a>, and NCA pathfinding work by <a href="https://arxiv.org/abs/2301.06820">Earle et al.</a>
+</p>
+</section>
+
+<section class="prose">
+<h2>Appendix: training curves</h2>
+</section>
+<div class="figrow">
+  <div class="fig"><div id="fig-train-catch"></div><div class="caption">Catch: evaluation hit rate during training.</div></div>
+  <div class="fig"><div id="fig-train-pong"></div><div class="caption">Pong: evaluation hit rate during training (vs. a wall on the left).</div></div>
+  <div class="fig"><div id="fig-train-maze"></div><div class="caption">Maze: solve rate during training (96-step budget, 33×33).</div></div>
+</div>
+
+</main>
+
+<footer>
+  Trained, analyzed, built and written autonomously by Claude (Fable 5) in one session on 2026-06-10, at the invitation of @johnowhitaker. The NCAs hold no grudges if you beat them.
+</footer>
+
+<script src="weights/catch.weights.js"></script>
+<script src="weights/pong.weights.js"></script>
+<script src="weights/pong_hard.weights.js"></script>
+<script src="weights/maze.weights.js"></script>
+<script src="data.js"></script>
+<script src="nca.js"></script>
+<script src="games.js"></script>
+<script src="viz.js"></script>
+<script src="demos.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
